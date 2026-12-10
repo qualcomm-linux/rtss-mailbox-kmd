@@ -43,6 +43,9 @@ arch/arm64/boot/dts/qcom/lemans-staging.dtso    (Lemans family, qcom,sa8775p-rts
 arch/arm64/boot/dts/qcom/monaco-staging.dtso    (Monaco family, qcom,qcs8300-rtss-mailbox)
 ```
 
+The RTSS mailbox uses the board staging overlay, please activate the
+staging overlay to probe the driver.
+
 ## Build Instructions
 
 ### Yocto (recommended)
