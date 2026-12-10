@@ -41,6 +41,8 @@ struct rtssmb_mmapinfo {
 	size_t size;
 };
 
+struct rtssmb_file_ctx;
+
 struct rtssmb_irqinfo {
 	unsigned int irq;
 	unsigned int client_id;
@@ -49,7 +51,7 @@ struct rtssmb_irqinfo {
 	unsigned int prot;
 	char *irq_name;
 	struct eventfd_ctx *event_fd_sig;
-	struct work_struct signal_work;
+	struct rtssmb_file_ctx *owner;
 };
 
 struct rtssmb_chaninfo {
@@ -72,6 +74,10 @@ struct rtssmb_file_ctx {
 	bool irq_enabled;                   /* true after SET_EVENT_FD; cleared by DIS or .release */
 	u32 cache_policy;                   /* RTSS_MB_CACHE_* — default NONCACHED */
 	bool sync_locked;                   /* true if O_SYNC/O_DSYNC on open — IOCTL override rejected */
+	struct mbox_chan *tx_mchan;         /* TX: mchan */
+	u32 tx_client_id;                   /* TX: (sender, client_id, signal_num) bound to tx_mchan */
+	u32 tx_signal_num;
+	u32 tx_sender;
 };
 
 struct rtssmb_sender_lut_entry {
@@ -184,34 +190,20 @@ static struct mbox_chan *rtssmb_get_mchan_by_signal(const struct rtssmb_chaninfo
 /**
  * rtssmb_send_interrupt() - Send an IPCC interrupt to RTSS.
  * @rtssmb_ctx: Driver context.
- * @sender:     IPCC controller instance of the TX channel.
- * @client:     IPCC client ID of the TX channel.
- * @sig:        IPCC signal ID of the TX channel.
+ * @mchan:      Target mbox channel
  *
  * Return: 0 on success, negative error on failure.
  */
-static int rtssmb_send_interrupt(struct rtssmb_handle *rtssmb_ctx, const unsigned int sender,
-	const unsigned int client, const unsigned int sig)
+static int rtssmb_send_interrupt(struct rtssmb_handle *rtssmb_ctx, struct mbox_chan *mchan)
 {
 	int ret;
-	struct mbox_chan *mchan;
-
-	mchan = rtssmb_get_mchan_by_signal(rtssmb_ctx->chaninfo, rtssmb_ctx->mbox_count,
-		sender, client, sig);
-	if (!mchan) {
-		dev_err(rtssmb_ctx->dev,
-			"unable to find mchan corresponding to sender %u client %u signal %u\n",
-			sender, client, sig);
-		return -ENODEV;
-	}
 
 	ret = mbox_send_message(mchan, NULL);
 	if (ret < 0) {
-		dev_err(rtssmb_ctx->dev, "mbox send message failed for sender %u client %u signal %u: %d\n",
-			sender, client, sig, ret);
+		dev_err(rtssmb_ctx->dev, "mbox send message failed: %d\n", ret);
 		return ret;
 	}
-
+	
 	mbox_client_txdone(mchan, 0);
 	return 0;
 }
@@ -250,15 +242,17 @@ static int rtssmb_get_irq_by_signal(const struct rtssmb_irqinfo *irqinfo, const 
  * @client:    IPCC client ID.
  * @signal:    IPCC signal ID.
  * @event_fd:  Userspace eventfd file descriptor.
+ * @owner:     fctx of the calling fd — recorded as the slot's owner
  *
  * Acquires eventfd reference and stores it under irq_lock for safe
  * access from the IRQ handler.
  *
- * Return: 0 on success, -ENOENT if signal not found, negative on bad fd.
+ * Return: 0 on success, -ENOENT if signal not found, -EBUSY if already
+ * owned by a different fd, negative on bad fd.
  */
 static int rtssmb_set_eventfd(struct rtssmb_irqinfo *irqinfo, const int irq_count,
 	const unsigned int sender, const unsigned int client, const unsigned int signal,
-	s32 *event_fd)
+	s32 *event_fd, struct rtssmb_file_ctx *owner)
 {
 	struct eventfd_ctx *ctx;
 	struct eventfd_ctx *old = NULL;
@@ -273,8 +267,14 @@ static int rtssmb_set_eventfd(struct rtssmb_irqinfo *irqinfo, const int irq_coun
 	for (i = 0; i < irq_count; i++) {
 		if (irqinfo[i].sender == sender && irqinfo[i].client_id == client &&
 		    irqinfo[i].signal_id == signal) {
+			if (irqinfo[i].event_fd_sig && irqinfo[i].owner != owner) {
+				spin_unlock_irqrestore(&rtssmb_ctx->irq_lock, flags);
+				eventfd_ctx_put(ctx);
+				return -EBUSY;
+			}
 			old = irqinfo[i].event_fd_sig;   /* capture before overwrite */
 			irqinfo[i].event_fd_sig = ctx;
+			irqinfo[i].owner = owner;
 			spin_unlock_irqrestore(&rtssmb_ctx->irq_lock, flags);
 			if (old)
 				eventfd_ctx_put(old);        /* drop old ref outside lock */
@@ -293,13 +293,18 @@ static int rtssmb_set_eventfd(struct rtssmb_irqinfo *irqinfo, const int irq_coun
  * @sender:    IPCC controller instance.
  * @client:    IPCC client ID.
  * @signal:    IPCC signal ID.
+ * @owner:     fctx of the calling fd — must match the slot's recorded
+ *             owner
  *
- * Clears the eventfd reference under irq_lock and drops the ctx refcount.
+ * Clears the eventfd reference and owner under irq_lock and drops the ctx
+ * refcount.
  *
- * Return: 0 on success, -ENOENT if not found or no eventfd registered.
+ * Return: 0 on success, -ENOENT if not found, not owned by @owner, or no
+ * eventfd registered.
  */
 static int rtssmb_release_eventfd(struct rtssmb_irqinfo *irqinfo, const int irq_count,
-	const unsigned int sender, const unsigned int client, const unsigned int signal)
+	const unsigned int sender, const unsigned int client, const unsigned int signal,
+	struct rtssmb_file_ctx *owner)
 {
 	struct eventfd_ctx *ctx = NULL;
 	unsigned long flags;
@@ -308,9 +313,11 @@ static int rtssmb_release_eventfd(struct rtssmb_irqinfo *irqinfo, const int irq_
 	spin_lock_irqsave(&rtssmb_ctx->irq_lock, flags);
 	for (i = 0; i < irq_count; i++) {
 		if (irqinfo[i].sender == sender && irqinfo[i].client_id == client &&
-		    irqinfo[i].signal_id == signal && irqinfo[i].event_fd_sig) {
+		    irqinfo[i].signal_id == signal && irqinfo[i].event_fd_sig &&
+		    irqinfo[i].owner == owner) {
 			ctx = irqinfo[i].event_fd_sig;
 			irqinfo[i].event_fd_sig = NULL;
+			irqinfo[i].owner = NULL;
 			break;
 		}
 	}
@@ -324,20 +331,51 @@ static int rtssmb_release_eventfd(struct rtssmb_irqinfo *irqinfo, const int irq_
 }
 
 /**
- * rtssmb_signal_work() - Workqueue handler: signal the registered eventfd.
- * @work: Embedded in rtssmb_irqinfo.
+ * rtssmb_eventfd_owned_by() - Check if @owner owns the RX signal's registration.
+ * @irqinfo:   IRQ info array.
+ * @irq_count: Array size.
+ * @sender:    IPCC controller instance.
+ * @client:    IPCC client ID.
+ * @signal:    IPCC signal ID.
+ * @owner:     fctx to check ownership for.
  *
- * Runs in process context. The ctx pointer is safe here because:
- * - .release and DIS_INTERRUPT both call disable_irq() which ensures the
- *   IRQ handler (and any scheduled work) has completed before they call
- *   rtssmb_release_eventfd() which drops the ctx.
- * - The work item is only scheduled when event_fd_sig is non-NULL; the
- *   pointer stays valid until after synchronize_irq() in the teardown path.
+ * Return: true if @owner holds the registration, false otherwise (including
+ * not found or unregistered).
  */
-static void rtssmb_signal_work(struct work_struct *work)
+static bool rtssmb_eventfd_owned_by(const struct rtssmb_irqinfo *irqinfo, const int irq_count,
+	const unsigned int sender, const unsigned int client, const unsigned int signal,
+	const struct rtssmb_file_ctx *owner)
 {
-	struct rtssmb_irqinfo *info =
-		container_of(work, struct rtssmb_irqinfo, signal_work);
+	unsigned long flags;
+	bool match = false;
+	int i;
+
+	spin_lock_irqsave(&rtssmb_ctx->irq_lock, flags);
+	for (i = 0; i < irq_count; i++) {
+		if (irqinfo[i].sender == sender && irqinfo[i].client_id == client &&
+		    irqinfo[i].signal_id == signal) {
+			match = irqinfo[i].owner == owner;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&rtssmb_ctx->irq_lock, flags);
+	return match;
+}
+
+/**
+ * rtssmb_intr_handler() - Top-half handler for incoming RTSS interrupts.
+ * @irq:  IRQ number.
+ * @data: The rtssmb_irqinfo entry
+ *
+ * Signals the eventfd directly from IRQ context -- eventfd_signal() only
+ * takes its own spin_lock_irqsave() and never sleeps, so this is safe here
+ * and skips the schedule_work()/kworker wakeup hop entirely.
+ *
+ * Return: IRQ_HANDLED.
+ */
+static irqreturn_t rtssmb_intr_handler(int irq, void *data)
+{
+	struct rtssmb_irqinfo *info = data;
 	struct eventfd_ctx *ctx;
 	unsigned long flags;
 
@@ -347,37 +385,11 @@ static void rtssmb_signal_work(struct work_struct *work)
 
 	if (ctx)
 		rtssmb_eventfd_signal(ctx);
-}
+	else
+		dev_warn_ratelimited(rtssmb_ctx->dev,
+			"IRQ %d fired with no eventfd registered\n", irq);
 
-/**
- * rtssmb_intr_handler() - Top-half handler for incoming RTSS interrupts.
- * @irq:  IRQ number.
- * @data: Unused.
- *
- * Schedules rtssmb_signal_work to signal the eventfd from process context,
- * avoiding the need for an eventfd refcount increment in IRQ context.
- *
- * Return: IRQ_HANDLED, or IRQ_NONE if no eventfd is registered.
- */
-static irqreturn_t rtssmb_intr_handler(int irq, void *data)
-{
-	unsigned long flags;
-	int i;
-
-	spin_lock_irqsave(&rtssmb_ctx->irq_lock, flags);
-	for (i = 0; i < rtssmb_ctx->irq_count; i++) {
-		if (rtssmb_ctx->irqinfo[i].irq == irq) {
-			if (rtssmb_ctx->irqinfo[i].event_fd_sig)
-				schedule_work(&rtssmb_ctx->irqinfo[i].signal_work);
-			spin_unlock_irqrestore(&rtssmb_ctx->irq_lock, flags);
-			return IRQ_HANDLED;
-		}
-	}
-	spin_unlock_irqrestore(&rtssmb_ctx->irq_lock, flags);
-
-	dev_warn_ratelimited(rtssmb_ctx->dev,
-		"IRQ %d fired with no handler registered\n", irq);
-	return IRQ_NONE;
+	return IRQ_HANDLED;
 }
 
 /**
@@ -495,23 +507,13 @@ static int rtssmb_release(struct inode *n, struct file *f)
 	mutex_unlock(&rtssmb_ctx->dev_lock);
 
 	if (do_cleanup) {
-		int i;
-
 		disable_irq(irq);
-		/* Flush any pending signal_work — the work reads event_fd_sig,
-		 * which rtssmb_release_eventfd is about to free.
-		 */
-		for (i = 0; i < rtssmb_ctx->irq_count; i++) {
-			if (rtssmb_ctx->irqinfo[i].irq == irq) {
-				flush_work(&rtssmb_ctx->irqinfo[i].signal_work);
-				break;
-			}
-		}
 		rtssmb_release_eventfd(rtssmb_ctx->irqinfo,
 				       rtssmb_ctx->irq_count,
 				       sender,
 				       client_id,
-				       signal_num);
+				       signal_num,
+				       fctx);
 	}
 
 	kfree(fctx);
@@ -538,32 +540,50 @@ static long rtssmb_io_devctl(struct file *f, unsigned int cmd, unsigned long arg
 	switch (cmd) {
 	case RTSS_MB_SEND_INTERRUPT: {
 		struct rtssmb_devctl data;
-
-		mutex_lock(&rtssmb_ctx->dev_lock);
-
 		ret = rtssmb_copy_devctl(rtssmb_ctx->dev, &data, arg);
 		if (ret) {
 			dev_err(rtssmb_ctx->dev, "devctl copy failed cmd=%x ret=%d\n", cmd, ret);
-			mutex_unlock(&rtssmb_ctx->dev_lock);
 			return ret;
 		}
 
 		if (data.evfdinfo.mode == RTSS_MB_MODE_TX) {
+			if (!fctx->tx_mchan) {
+				fctx->tx_mchan = rtssmb_get_mchan_by_signal(rtssmb_ctx->chaninfo,
+					rtssmb_ctx->mbox_count, data.evfdinfo.sender,
+					data.evfdinfo.client_id, data.evfdinfo.signal_num);
+				if (!fctx->tx_mchan) {
+					dev_err(rtssmb_ctx->dev,
+						"unable to find mchan for sender %u client %u signal %u\n",
+						data.evfdinfo.sender, data.evfdinfo.client_id,
+						data.evfdinfo.signal_num);
+					return -ENODEV;
+				}
+
+				fctx->tx_sender     = data.evfdinfo.sender;
+				fctx->tx_client_id  = data.evfdinfo.client_id;
+				fctx->tx_signal_num = data.evfdinfo.signal_num;
+			} else if (fctx->tx_sender != data.evfdinfo.sender ||
+				   fctx->tx_client_id != data.evfdinfo.client_id ||
+				   fctx->tx_signal_num != data.evfdinfo.signal_num) {
+				dev_err(rtssmb_ctx->dev,
+					"fd bound to sender %u client %u signal %u, got %u/%u/%u\n",
+					fctx->tx_sender, fctx->tx_client_id, fctx->tx_signal_num,
+					data.evfdinfo.sender, data.evfdinfo.client_id,
+					data.evfdinfo.signal_num);
+				return -EINVAL;
+			}
+
 			dev_dbg(rtssmb_ctx->dev, "sending irq sender %u client %u signal %u\n",
 				data.evfdinfo.sender, data.evfdinfo.client_id, data.evfdinfo.signal_num);
 
-			ret = rtssmb_send_interrupt(rtssmb_ctx, data.evfdinfo.sender,
-				data.evfdinfo.client_id, data.evfdinfo.signal_num);
-			if (ret < 0) {
-				mutex_unlock(&rtssmb_ctx->dev_lock);
+			ret = rtssmb_send_interrupt(rtssmb_ctx, fctx->tx_mchan);
+			if (ret < 0)
 				return ret;
-			}
 		} else {
 			ret = -EPERM;
 			dev_err(rtssmb_ctx->dev, "send interrupt not permitted on RX channel\n");
 		}
 
-		mutex_unlock(&rtssmb_ctx->dev_lock);
 		break;
 	}
 
@@ -593,7 +613,7 @@ static long rtssmb_io_devctl(struct file *f, unsigned int cmd, unsigned long arg
 
 			ret = rtssmb_set_eventfd(rtssmb_ctx->irqinfo, rtssmb_ctx->irq_count,
 				data.evfdinfo.sender, data.evfdinfo.client_id, data.evfdinfo.signal_num,
-				&data.evfdinfo.event_fd);
+				&data.evfdinfo.event_fd, fctx);
 			if (ret) {
 				dev_err(rtssmb_ctx->dev, "set eventfd failed: %d\n", ret);
 				mutex_unlock(&rtssmb_ctx->dev_lock);
@@ -609,7 +629,8 @@ static long rtssmb_io_devctl(struct file *f, unsigned int cmd, unsigned long arg
 					rtssmb_ctx->irq_count,
 					data.evfdinfo.sender,
 					data.evfdinfo.client_id,
-					data.evfdinfo.signal_num);
+					data.evfdinfo.signal_num,
+					fctx);
 				mutex_unlock(&rtssmb_ctx->dev_lock);
 				return ret;
 			}
@@ -655,26 +676,24 @@ static long rtssmb_io_devctl(struct file *f, unsigned int cmd, unsigned long arg
 				return ret;
 			}
 
+			if (!rtssmb_eventfd_owned_by(rtssmb_ctx->irqinfo, rtssmb_ctx->irq_count,
+					data.evfdinfo.sender, data.evfdinfo.client_id,
+					data.evfdinfo.signal_num, fctx)) {
+				dev_err(rtssmb_ctx->dev,
+					"DIS_INTERRUPT: not owner of sender %u client %u signal %u\n",
+					data.evfdinfo.sender, data.evfdinfo.client_id, data.evfdinfo.signal_num);
+				mutex_unlock(&rtssmb_ctx->dev_lock);
+				return -EPERM;
+			}
+
 			/* Disable first — guarantees handler has exited and will not
 			 * re-enter before we clear the eventfd pointer.
 			 */
 			disable_irq(irq);
 
-			/* Flush any pending signal_work before releasing ctx. */
-			{
-				int j;
-
-				for (j = 0; j < rtssmb_ctx->irq_count; j++) {
-					if (rtssmb_ctx->irqinfo[j].irq == irq) {
-						flush_work(&rtssmb_ctx->irqinfo[j].signal_work);
-						break;
-					}
-				}
-			}
-
 			ret = rtssmb_release_eventfd(rtssmb_ctx->irqinfo,
 				rtssmb_ctx->irq_count, data.evfdinfo.sender, data.evfdinfo.client_id,
-				data.evfdinfo.signal_num);
+				data.evfdinfo.signal_num, fctx);
 			if (ret) {
 				dev_err(rtssmb_ctx->dev, "release eventfd failed: %d\n", ret);
 				enable_irq(irq);  /* undo disable — signal still registered */
@@ -780,6 +799,8 @@ static long rtssmb_io_devctl(struct file *f, unsigned int cmd, unsigned long arg
 	return ret;
 }
 
+static const struct vm_operations_struct rtssmb_vm_ops = { };
+
 /**
  * rtssmb_mmap() - mmap handler to map the mailbox or OTA region to userspace.
  * @f:   Open file handle — private_data carries the per-fd rtssmb_file_ctx.
@@ -819,17 +840,23 @@ static int rtssmb_mmap(struct file *f, struct vm_area_struct *vma)
 		return -EINVAL;
 	}
 
-	if ((vma->vm_end - vma->vm_start) > size) {
-		dev_err(rtssmb_ctx->dev,
-			"mmap: VMA size 0x%lx exceeds region size 0x%zx\n",
-			vma->vm_end - vma->vm_start, size);
+	if (!size || !PAGE_ALIGNED(size)) {
+		dev_err(rtssmb_ctx->dev, "mmap: region size 0x%zx not page-aligned or zero\n",
+			size);
 		fctx->mmap_ioctl_set = false;
 		mutex_unlock(&rtssmb_ctx->dev_lock);
 		return -EINVAL;
 	}
 
-	/* Use the VMA size — caller may map a sub-region of the physical window. */
-	size = vma->vm_end - vma->vm_start;
+	if ((vma->vm_end - vma->vm_start) !=
+	    size + RTSS_MB_GUARD_TOTAL_PAGES * PAGE_SIZE) {
+		dev_err(rtssmb_ctx->dev,
+			"mmap: VMA size 0x%lx != region size 0x%zx + guard pages\n",
+			vma->vm_end - vma->vm_start, size);
+		fctx->mmap_ioctl_set = false;
+		mutex_unlock(&rtssmb_ctx->dev_lock);
+		return -EINVAL;
+	}
 
 	/* Apply cache policy — follows mem.c phys_mem_access_prot() model:
 	 * no-map DDR is above high_memory → default noncached.
@@ -849,10 +876,9 @@ static int rtssmb_mmap(struct file *f, struct vm_area_struct *vma)
 		break;
 	}
 
-	/* remap_pfn_range sets VM_IO | VM_PFNMAP automatically.
-	 * No explicit vm_flags_set needed — kernel handles all VM_ flags.
-	 */
-	ret = remap_pfn_range(vma, vma->vm_start,
+	vma->vm_ops = &rtssmb_vm_ops;
+	vm_flags_set(vma, VM_DONTCOPY);
+	ret = remap_pfn_range(vma, vma->vm_start + RTSS_MB_GUARD_PAGES * PAGE_SIZE,
 			      PFN_DOWN(phy_addr), size, vma->vm_page_prot);
 
 	/* Reset regardless of success/failure — prevents flag sticking on error */
@@ -1187,12 +1213,11 @@ static int rtssmb_populate_irq(struct platform_device *pdev, struct rtssmb_handl
 		if (!rtssmb_ctx->irqinfo[count].irq_name)
 			return -ENOMEM;
 		strscpy(rtssmb_ctx->irqinfo[count].irq_name, intr_name, irq_name_size);
-		INIT_WORK(&rtssmb_ctx->irqinfo[count].signal_work, rtssmb_signal_work);
 
 		dev_dbg(rtssmb_ctx->dev, "requesting irq %d\n", rtssmb_ctx->irqinfo[count].irq);
 		ret = devm_request_irq(&pdev->dev, rtssmb_ctx->irqinfo[count].irq,
 			rtssmb_intr_handler, 0,
-			rtssmb_ctx->irqinfo[count].irq_name, rtssmb_ctx);
+			rtssmb_ctx->irqinfo[count].irq_name, &rtssmb_ctx->irqinfo[count]);
 		if (ret) {
 			dev_err(rtssmb_ctx->dev, "irq %d request failed: %d\n",
 				 rtssmb_ctx->irqinfo[count].irq, ret);

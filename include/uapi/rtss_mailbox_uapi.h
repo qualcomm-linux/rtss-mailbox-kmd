@@ -50,11 +50,17 @@
 #define RTSS_MB_CACHE_WRITECOMBINE	1U
 #define RTSS_MB_CACHE_DEVICE		2U
 
+/*
+ * Guard pages setting.
+ */
+#define RTSS_MB_GUARD_PAGES		1U
+#define RTSS_MB_GUARD_TOTAL_PAGES	(2U * RTSS_MB_GUARD_PAGES)
 /**
  * struct rtssmb_region - Physical region descriptor returned by KMD.
  * @addr:   Physical address to pass to mmap(). KMD pre-adjusts this to the
  *          start of the active descriptor sub-region within the carveout.
- * @size:   Size in bytes to pass to mmap().
+ * @size:   Size in bytes of the real region. mmap() must request
+ *          size + RTSS_MB_GUARD_TOTAL_PAGES * <page size> bytes.
  * @offset: Reserved — always 0. KMD pre-adjusts @addr so UMD uses the
  *          mmap pointer directly as the descriptor base.
  */
