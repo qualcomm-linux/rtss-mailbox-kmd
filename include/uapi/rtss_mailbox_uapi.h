@@ -22,7 +22,7 @@
  *             Old userspace still works; new fields are zero-filled by KMD.
  */
 #define RTSS_MB_UAPI_VERSION_MAJOR	1
-#define RTSS_MB_UAPI_VERSION_MINOR	0
+#define RTSS_MB_UAPI_VERSION_MINOR	1
 #define RTSS_MB_UAPI_VERSION \
 	((RTSS_MB_UAPI_VERSION_MAJOR << 16) | RTSS_MB_UAPI_VERSION_MINOR)
 
