@@ -134,8 +134,8 @@ The driver enforces a UAPI version check on every IOCTL call:
 
 ```c
 /* include/uapi/rtss_mailbox_uapi.h */
-#define RTSS_MB_UAPI_VERSION_MAJOR  1
-#define RTSS_MB_UAPI_VERSION_MINOR  1
+#define RTSS_MB_UAPI_VERSION_MAJOR  2
+#define RTSS_MB_UAPI_VERSION_MINOR  0
 ```
 
 A major version mismatch between KMD and UMD is rejected with `-EINVAL`.

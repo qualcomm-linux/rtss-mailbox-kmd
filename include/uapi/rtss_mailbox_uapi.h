@@ -21,8 +21,8 @@
  * MINOR bump: additive change (new field appended, new IOCTL added).
  *             Old userspace still works; new fields are zero-filled by KMD.
  */
-#define RTSS_MB_UAPI_VERSION_MAJOR	1
-#define RTSS_MB_UAPI_VERSION_MINOR	1
+#define RTSS_MB_UAPI_VERSION_MAJOR	2
+#define RTSS_MB_UAPI_VERSION_MINOR	0
 #define RTSS_MB_UAPI_VERSION \
 	((RTSS_MB_UAPI_VERSION_MAJOR << 16) | RTSS_MB_UAPI_VERSION_MINOR)
 
@@ -55,8 +55,26 @@
  */
 #define RTSS_MB_GUARD_PAGES		1U
 #define RTSS_MB_GUARD_TOTAL_PAGES	(2U * RTSS_MB_GUARD_PAGES)
+
+/**
+ * struct rtssmb_io_hdr - Common version/size header.
+ * @size:         sizeof(caller's full struct) at userspace build time.
+ * @uapi_version: RTSS_MB_UAPI_VERSION encoded by userspace.
+ * @ioctl_magic:  must equal RTSS_MB_IO_MAGIC.
+ *
+ * Embedded as the first member of every versioned IOCTL struct 
+ * so KMD can validate it once, generically, regardless of
+ * which struct follows.
+ */
+struct rtssmb_io_hdr {
+	__u32 size;
+	__u32 uapi_version;
+	__u32 ioctl_magic;
+};
+
 /**
  * struct rtssmb_region - Physical region descriptor returned by KMD.
+ * @hdr:    common header.
  * @addr:   Physical address to pass to mmap(). KMD pre-adjusts this to the
  *          start of the active descriptor sub-region within the carveout.
  * @size:   Size in bytes of the real region. mmap() must request
@@ -65,6 +83,7 @@
  *          mmap pointer directly as the descriptor base.
  */
 struct rtssmb_region {
+	struct rtssmb_io_hdr hdr;
 	__u64 addr;
 	__u32 size;
 	__u32 offset;
@@ -93,19 +112,25 @@ struct rtssmb_evfd_info {
 
 /**
  * struct rtssmb_devctl - IOCTL payload for channel operations.
- * @size:         sizeof(struct rtssmb_devctl) at userspace build time.
- * @uapi_version: RTSS_MB_UAPI_VERSION encoded by userspace.
- * @ioctl_magic:  must equal RTSS_MB_IO_MAGIC.
- * @evfdinfo:     channel-specific data.
+ * @hdr:      common header.
+ * @evfdinfo: channel-specific data.
  *
  * Fields must only be appended at the end. Never remove, rename, or reorder.
  * Append → bump MINOR. Remove/reorder → bump MAJOR.
  */
 struct rtssmb_devctl {
-	__u32 size;
-	__u32 uapi_version;
-	__u32 ioctl_magic;
+	struct rtssmb_io_hdr hdr;
 	struct rtssmb_evfd_info evfdinfo;
+};
+
+/**
+ * struct rtssmb_mmap_attr - IOCTL payload for RTSS_MB_SET_MMAP_ATTR.
+ * @hdr:          common header.
+ * @cache_policy: one of RTSS_MB_CACHE_*.
+ */
+struct rtssmb_mmap_attr {
+	struct rtssmb_io_hdr hdr;
+	__u32 cache_policy;
 };
 
 /* Channel IOCTLs — carry struct rtssmb_devctl (userspace → kernel only) */
@@ -116,15 +141,16 @@ struct rtssmb_devctl {
 /*
  * Region IOCTLs — KMD returns struct rtssmb_region from DT carveouts.
  * KMD stages the region for the subsequent mmap() on the same fd.
+ * Userspace must populate .hdr before the call; KMD validates it and
+ * overwrites the whole struct with the result.
  */
-#define RTSS_MB_GET_MB_REGION	_IOR(RTSS_MB_IO_MAGIC,  0x4, struct rtssmb_region)
-#define RTSS_MB_GET_OTA_REGION	_IOR(RTSS_MB_IO_MAGIC,  0x5, struct rtssmb_region)
+#define RTSS_MB_GET_MB_REGION	_IOWR(RTSS_MB_IO_MAGIC, 0x4, struct rtssmb_region)
+#define RTSS_MB_GET_OTA_REGION	_IOWR(RTSS_MB_IO_MAGIC, 0x5, struct rtssmb_region)
 
 /*
  * Cache policy override IOCTL — must be called after GET_*_REGION and before mmap().
  * Rejected if fd was opened with O_SYNC or O_DSYNC (those take highest priority).
- * Arg: __u32 RTSS_MB_CACHE_* value.
  */
-#define RTSS_MB_SET_MMAP_ATTR	_IOW(RTSS_MB_IO_MAGIC,  0x6, __u32)
+#define RTSS_MB_SET_MMAP_ATTR	_IOW(RTSS_MB_IO_MAGIC,  0x6, struct rtssmb_mmap_attr)
 
 #endif /* _UAPI_RTSS_MAILBOX_H */
