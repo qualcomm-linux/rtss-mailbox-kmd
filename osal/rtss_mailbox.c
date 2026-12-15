@@ -393,6 +393,48 @@ static irqreturn_t rtssmb_intr_handler(int irq, void *data)
 }
 
 /**
+ * rtssmb_check_io_hdr() - Validate the common struct rtssmb_io_hdr prefix
+ * shared by every versioned IOCTL struct, and return its reported size.
+ * @dev:      Device for error logging.
+ * @arg:      Userspace pointer from ioctl arg — must point at a struct
+ *            whose first member is struct rtssmb_io_hdr.
+ * @min_size: Smallest struct size KMD accepts for this IOCTL.
+ * @out_size: Set to the userspace-reported struct size on success.
+ *
+ * Return: 0 on success, -EFAULT on bad pointer, -EINVAL on version/magic/
+ * size mismatch.
+ */
+static int rtssmb_check_io_hdr(struct device *dev, unsigned long arg,
+				size_t min_size, __u32 *out_size)
+{
+	struct rtssmb_io_hdr __user *uhdr = (struct rtssmb_io_hdr __user *)arg;
+	struct rtssmb_io_hdr hdr;
+
+	if (copy_from_user(&hdr, uhdr, sizeof(hdr)))
+		return -EFAULT;
+
+	if ((hdr.uapi_version >> 16) != RTSS_MB_UAPI_VERSION_MAJOR) {
+		dev_err(dev, "UAPI major mismatch: kernel=%u userspace=%u\n",
+			RTSS_MB_UAPI_VERSION_MAJOR, hdr.uapi_version >> 16);
+		return -EINVAL;
+	}
+
+	if (hdr.ioctl_magic != RTSS_MB_IO_MAGIC) {
+		dev_err(dev, "bad ioctl magic 0x%x\n", hdr.ioctl_magic);
+		return -EINVAL;
+	}
+
+	if (hdr.size < min_size) {
+		dev_err(dev, "struct size %u too small (need >= %zu)\n",
+			hdr.size, min_size);
+		return -EINVAL;
+	}
+
+	*out_size = hdr.size;
+	return 0;
+}
+
+/**
  * rtssmb_copy_devctl() - Version-checked copy of devctl struct from userspace.
  * @dev:   Device for error logging.
  * @kdata: Output kernel buffer.
@@ -406,36 +448,20 @@ static irqreturn_t rtssmb_intr_handler(int irq, void *data)
 static int rtssmb_copy_devctl(struct device *dev, struct rtssmb_devctl *kdata,
 			      unsigned long arg)
 {
-	struct rtssmb_devctl __user *udata = (struct rtssmb_devctl __user *)arg;
 	__u32 user_size;
-	__u32 user_ver;
 	size_t copy_size;
+	int ret;
 
-	if (get_user(user_size, &udata->size) ||
-	    get_user(user_ver,  &udata->uapi_version))
-		return -EFAULT;
-
-	if ((user_ver >> 16) != RTSS_MB_UAPI_VERSION_MAJOR) {
-		dev_err(dev, "UAPI major mismatch: kernel=%u userspace=%u\n",
-			RTSS_MB_UAPI_VERSION_MAJOR, user_ver >> 16);
-		return -EINVAL;
-	}
-
-	if (user_size < offsetof(struct rtssmb_devctl, evfdinfo)) {
-		dev_err(dev, "devctl size %u too small\n", user_size);
-		return -EINVAL;
-	}
+	ret = rtssmb_check_io_hdr(dev, arg, offsetof(struct rtssmb_devctl, evfdinfo),
+				  &user_size);
+	if (ret)
+		return ret;
 
 	memset(kdata, 0, sizeof(*kdata));
 	copy_size = min_t(size_t, user_size, sizeof(*kdata));
 
-	if (copy_from_user(kdata, udata, copy_size))
+	if (copy_from_user(kdata, (void __user *)arg, copy_size))
 		return -EFAULT;
-
-	if (kdata->ioctl_magic != RTSS_MB_IO_MAGIC) {
-		dev_err(dev, "bad ioctl magic 0x%x\n", kdata->ioctl_magic);
-		return -EINVAL;
-	}
 
 	return 0;
 }
@@ -715,6 +741,11 @@ static long rtssmb_io_devctl(struct file *f, unsigned int cmd, unsigned long arg
 	case RTSS_MB_GET_MB_REGION: {
 		struct rtssmb_region __user *ureq = (struct rtssmb_region __user *)arg;
 		struct rtssmb_region region;
+		__u32 user_size;
+
+		ret = rtssmb_check_io_hdr(rtssmb_ctx->dev, arg, sizeof(region), &user_size);
+		if (ret)
+			return ret;
 
 		mutex_lock(&rtssmb_ctx->dev_lock);
 		if (fctx->mmap_ioctl_set) {
@@ -728,6 +759,10 @@ static long rtssmb_io_devctl(struct file *f, unsigned int cmd, unsigned long arg
 		 * mb_handle_size == 0 is the match-data legacy choice:
 		 * fall back to the derived mb_size - mb_offset.
 		 */
+		memset(&region, 0, sizeof(region));
+		region.hdr.size         = sizeof(region);
+		region.hdr.uapi_version = RTSS_MB_UAPI_VERSION;
+		region.hdr.ioctl_magic  = RTSS_MB_IO_MAGIC;
 		region.addr   = rtssmb_ctx->mb_addr + rtssmb_ctx->mb_offset;
 		region.size   = rtssmb_ctx->mb_handle_size > 0 ?
 				rtssmb_ctx->mb_handle_size :
@@ -749,6 +784,11 @@ static long rtssmb_io_devctl(struct file *f, unsigned int cmd, unsigned long arg
 	case RTSS_MB_GET_OTA_REGION: {
 		struct rtssmb_region __user *ureq = (struct rtssmb_region __user *)arg;
 		struct rtssmb_region region;
+		__u32 user_size;
+
+		ret = rtssmb_check_io_hdr(rtssmb_ctx->dev, arg, sizeof(region), &user_size);
+		if (ret)
+			return ret;
 
 		mutex_lock(&rtssmb_ctx->dev_lock);
 		if (fctx->mmap_ioctl_set) {
@@ -756,6 +796,10 @@ static long rtssmb_io_devctl(struct file *f, unsigned int cmd, unsigned long arg
 			mutex_unlock(&rtssmb_ctx->dev_lock);
 			return -EBUSY;
 		}
+		memset(&region, 0, sizeof(region));
+		region.hdr.size         = sizeof(region);
+		region.hdr.uapi_version = RTSS_MB_UAPI_VERSION;
+		region.hdr.ioctl_magic  = RTSS_MB_IO_MAGIC;
 		region.addr     = rtssmb_ctx->ota_addr;
 		region.size     = rtssmb_ctx->ota_size;
 		region.offset   = rtssmb_ctx->ota_offset;
@@ -773,21 +817,28 @@ static long rtssmb_io_devctl(struct file *f, unsigned int cmd, unsigned long arg
 	}
 
 	case RTSS_MB_SET_MMAP_ATTR: {
-		u32 policy;
+		struct rtssmb_mmap_attr kdata;
+		__u32 user_size;
 
 		if (fctx->sync_locked) {
 			dev_err(rtssmb_ctx->dev,
 				"SET_MMAP_ATTR: rejected — fd opened with O_SYNC/O_DSYNC\n");
 			return -EPERM;
 		}
-		if (get_user(policy, (__u32 __user *)arg))
+		ret = rtssmb_check_io_hdr(rtssmb_ctx->dev, arg, sizeof(kdata), &user_size);
+		if (ret)
+			return ret;
+
+		if (copy_from_user(&kdata, (void __user *)arg, sizeof(kdata)))
 			return -EFAULT;
-		if (policy > RTSS_MB_CACHE_DEVICE) {
-			dev_err(rtssmb_ctx->dev, "SET_MMAP_ATTR: invalid policy %u\n", policy);
+
+		if (kdata.cache_policy > RTSS_MB_CACHE_DEVICE) {
+			dev_err(rtssmb_ctx->dev, "SET_MMAP_ATTR: invalid policy %u\n",
+				kdata.cache_policy);
 			return -EINVAL;
 		}
 		mutex_lock(&rtssmb_ctx->dev_lock);
-		fctx->cache_policy = policy;
+		fctx->cache_policy = kdata.cache_policy;
 		mutex_unlock(&rtssmb_ctx->dev_lock);
 		break;
 	}
